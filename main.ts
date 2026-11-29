@@ -10,9 +10,12 @@
 // entry fill price, at most STOP_LOSS below it, or the position has been held for
 // MAX_HELD_BATCHES batches (counted from the first batch that shows it).
 //
-// The entry price is our own buy's fill price from batch.fills — the exact price the buy
-// executed at — not the position's cost_quote_units, which is a position-level quote amount
-// with the fee folded in.
+// The entry price is our own buy's fill price from batch.fills — the exact per-unit price the
+// buy executed at — not the position's cost_quote_units. cost_quote_units is a position-level
+// quote total with the fee folded in, not a per-unit price: deriving a price from it would
+// bake the fee into the cost basis, so TAKE_PROFIT and STOP_LOSS would trigger on fee-adjusted
+// moves instead of real market moves. The recorded fill price is a per-unit execution price
+// in the same units as the bar closes the move is measured against.
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const STAKE_QUOTE_UNITS = 350_000_000n;
@@ -26,27 +29,32 @@ const MAX_SLIPPAGE_BPS = 100;
 const BPS = 10_000n;
 
 /** Every close seen so far, by symbol, as float64. */
-const closesBySymbol = new Map<string, number[]>();
+const closeHistoryBySymbol = new Map<string, number[]>();
 /** The price our own buy filled at, by symbol; forgotten by the sell fill that closes the position. */
-const entryFillPriceBySymbol = new Map<string, number>();
+const openEntryFillPriceBySymbol = new Map<string, number>();
 /** The batch seq on which an open position was first seen held, by symbol. */
-const firstHeldSeqBySymbol = new Map<string, number>();
+const firstHeldBatchSeqBySymbol = new Map<string, number>();
 /** The batch seq of the last sell fill, for the re-entry cool-down; null before the first exit. */
-let lastExitSeq: number | null = null;
+let lastExitBatchSeq: number | null = null;
+
+/** True when an open position should be closed: take-profit hit, stop-loss hit, or held too long. */
+function shouldExitPosition(moveSinceEntry: number, heldBatches: number): boolean {
+  return moveSinceEntry >= TAKE_PROFIT || moveSinceEntry <= STOP_LOSS || heldBatches >= MAX_HELD_BATCHES;
+}
 
 await runBars({
   onBatch(state, batch) {
     for (const bar of batch.bars) {
-      const closes = closesBySymbol.get(bar.symbol);
-      if (closes === undefined) closesBySymbol.set(bar.symbol, [Number(bar.c)]);
-      else closes.push(Number(bar.c));
+      const closeHistory = closeHistoryBySymbol.get(bar.symbol);
+      if (closeHistory === undefined) closeHistoryBySymbol.set(bar.symbol, [Number(bar.c)]);
+      else closeHistory.push(Number(bar.c));
     }
     for (const fill of batch.fills) {
       if (fill.status !== 'filled') continue;
-      if (fill.side === 'buy') entryFillPriceBySymbol.set(fill.symbol, Number(fill.price));
+      if (fill.side === 'buy') openEntryFillPriceBySymbol.set(fill.symbol, Number(fill.price));
       else {
-        entryFillPriceBySymbol.delete(fill.symbol);
-        lastExitSeq = batch.seq;
+        openEntryFillPriceBySymbol.delete(fill.symbol);
+        lastExitBatchSeq = batch.seq;
       }
     }
 
@@ -58,26 +66,29 @@ await runBars({
 
     for (const s of state.hello.symbols) {
       const symbol = s.symbol;
-      const closes = closesBySymbol.get(symbol) ?? [];
-      const latestClose = closes[closes.length - 1];
+      const closeHistory = closeHistoryBySymbol.get(symbol) ?? [];
+      const latestClose = closeHistory[closeHistory.length - 1];
       const position = state.positions.get(symbol);
 
       if (position !== undefined && position.qty > 0n) {
-        let firstHeldSeq = firstHeldSeqBySymbol.get(symbol);
+        let firstHeldSeq = firstHeldBatchSeqBySymbol.get(symbol);
         if (firstHeldSeq === undefined) {
           firstHeldSeq = state.seq;
-          firstHeldSeqBySymbol.set(symbol, firstHeldSeq);
+          firstHeldBatchSeqBySymbol.set(symbol, firstHeldSeq);
         }
         const heldBatches = state.seq - firstHeldSeq + 1;
-        const entryFillPrice = entryFillPriceBySymbol.get(symbol);
-        const move = entryFillPrice !== undefined && latestClose !== undefined ? (latestClose - entryFillPrice) / entryFillPrice : 0;
-        if (move >= TAKE_PROFIT || move <= STOP_LOSS || heldBatches >= MAX_HELD_BATCHES) {
+        const entryFillPrice = openEntryFillPriceBySymbol.get(symbol);
+        const moveSinceEntry =
+          entryFillPrice !== undefined && latestClose !== undefined
+            ? (latestClose - entryFillPrice) / entryFillPrice
+            : 0;
+        if (shouldExitPosition(moveSinceEntry, heldBatches)) {
           orders.push({ side: 'sell', symbol, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         }
       } else {
-        firstHeldSeqBySymbol.delete(symbol);
-        const cooledDown = lastExitSeq === null || state.seq - lastExitSeq >= REENTRY_WAIT_BATCHES;
-        if (cooledDown && closes.length > DIP_BARS && latestClose! <= closes[closes.length - 1 - DIP_BARS]! * (1 - DIP_FRACTION)) {
+        firstHeldBatchSeqBySymbol.delete(symbol);
+        const cooledDown = lastExitBatchSeq === null || state.seq - lastExitBatchSeq >= REENTRY_WAIT_BATCHES;
+        if (cooledDown && closeHistory.length > DIP_BARS && latestClose! <= closeHistory[closeHistory.length - 1 - DIP_BARS]! * (1 - DIP_FRACTION)) {
           let notional = STAKE_QUOTE_UNITS;
           if (weightCap < notional) notional = weightCap;
           if (state.cash < notional) notional = state.cash;
